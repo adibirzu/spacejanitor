@@ -499,3 +499,69 @@ fn non_unix_linux_command_execution_fails_closed() {
         assert!(matches!(err, sj_core::SjError::ExecutionGate(_)));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn hanging_container_probes_do_not_block_audit_or_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("SJ_HANG_PROBE_CHILD").is_some() {
+        let home = PathBuf::from(std::env::var_os("SJ_TEST_HOME").unwrap());
+        let tmp = home.join("tmp");
+        let audit = sj_core::linux::discover_linux_audit(&home, Some(&tmp));
+        let json = serde_json::to_string(&audit).unwrap();
+        assert!(json.contains("docker_probe_timeout"), "{json}");
+        assert!(json.contains("podman_probe_timeout"), "{json}");
+        let plan = build_remediation_plan_with_linux(
+            &home,
+            &ProtectionContext::new(home.clone(), vec![]),
+            &PlanOptions { include_trash: false, ..PlanOptions::default() },
+            &LinuxPlanOptions { include_linux: true, tmp_root_override: Some(tmp), ..LinuxPlanOptions::default() },
+        ).unwrap();
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(json.contains("docker_probe_timeout"), "{json}");
+        assert!(json.contains("podman_probe_timeout"), "{json}");
+        return;
+    }
+    let temp = safe_tempdir();
+    let home = temp.path().join("home");
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(home.join("tmp")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["docker", "podman", "journalctl", "systemctl"] {
+        let path = bin.join(name);
+        let script = if name == "docker" || name == "podman" { "#!/bin/sh\necho $$ >> \"$SJ_PID_LOG\"\nexec /bin/sleep 30\n" } else { "#!/bin/sh\nexit 1\n" };
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "hanging_container_probes_do_not_block_audit_or_plan", "--nocapture"])
+        .env("SJ_HANG_PROBE_CHILD", "1")
+        .env("SJ_TEST_HOME", &home)
+        .env("SJ_PID_LOG", temp.path().join("pids"))
+        .env_remove("HF_HOME")
+        .env_remove("OLLAMA_MODELS")
+        .env("PATH", &bin)
+        .stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "audit or plan did not report probe timeouts");
+            let pids = fs::read_to_string(temp.path().join("pids")).unwrap();
+            assert_eq!(pids.lines().count(), 4);
+            for pid in pids.lines() {
+                let pid = pid.parse::<libc::pid_t>().unwrap();
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "timed-out child {pid} survived");
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("audit and plan exceeded the timeout");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

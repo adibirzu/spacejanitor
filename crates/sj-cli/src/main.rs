@@ -721,6 +721,9 @@ fn run() -> Result<(), CliError> {
                     serde_json::to_string_pretty(&report).map_err(SjError::from)?
                 );
             } else {
+                if !report.warnings.is_empty() {
+                    eprintln!("linux-audit incomplete: {}", report.warnings.join(", "));
+                }
                 println!(
                     "linux-audit: {}/{} | mounts={} appimages={} docker_exited={} podman_exited={} journald={}B apt={}B systemd_sys_failed={} systemd_user_failed={}",
                     report.os,

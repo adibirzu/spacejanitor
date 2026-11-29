@@ -582,7 +582,7 @@ fn call_timeout() -> Duration {
 
 /// Run a command with a hard timeout, optional stdin, and stdout capture on a reader thread (so a
 /// large output cannot deadlock the wait loop). Timeout kills the child and reports `git_timeout`.
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     mut cmd: Command,
     input: Option<Vec<u8>>,
     timeout: Duration,
