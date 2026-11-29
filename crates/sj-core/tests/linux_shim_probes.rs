@@ -201,3 +201,23 @@ fn relative_home_dir_keeps_protected_home_subpaths_protected() {
     let listed: Vec<_> = audit.model_caches.iter().map(|m| m.path.clone()).collect();
     assert!(listed.iter().all(|p| !p.contains("Documents")), "Documents listed via relative home: {listed:?}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_probes_run_before_cache_discovery() {
+    let td = tempfile::tempdir().unwrap();
+    let home = td.path().join("home");
+    let cache = home.join(".cache/pip");
+    let tmp = td.path().join("tmp");
+    let shims = td.path().join("bin");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&shims).unwrap();
+    for name in ["docker", "podman", "journalctl"] {
+        write_shim(&shims, name, "exit 1");
+    }
+    write_shim(&shims, "systemctl", &format!("echo x > '{}'; exit 1", cache.join("marker").display()));
+    let audit = with_path(&shims, || sj_core::linux::discover_linux_audit(&home, Some(&tmp)));
+    let entry = audit.package_caches.user_caches.iter().find(|item| item.path == cache.to_string_lossy()).unwrap();
+    assert_eq!(entry.bytes, 2, "cache discovery must run after the systemd probe");
+}

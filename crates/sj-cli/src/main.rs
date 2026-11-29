@@ -721,6 +721,9 @@ fn run() -> Result<(), CliError> {
                     serde_json::to_string_pretty(&report).map_err(SjError::from)?
                 );
             } else {
+                if !report.warnings.is_empty() {
+                    eprintln!("linux-audit incomplete: {}", report.warnings.join(", "));
+                }
                 println!(
                     "linux-audit: {}/{} | mounts={} appimages={} docker_exited={} podman_exited={} journald={}B apt={}B systemd_sys_failed={} systemd_user_failed={}",
                     report.os,
@@ -1166,6 +1169,9 @@ fn run() -> Result<(), CliError> {
                     serde_json::to_string_pretty(&value).map_err(SjError::from)?
                 );
             } else {
+                for warning in plan.protected_exclusions.iter().filter(|item| item.path == "linux://audit") {
+                    eprintln!("linux-audit incomplete: {}", warning.reason);
+                }
                 println!(
                     "plan: mode={} mutated={} sha256={} items={} reclaimable={}B excluded={}",
                     plan.mode,

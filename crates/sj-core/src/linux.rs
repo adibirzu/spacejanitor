@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const DEFAULT_STALE_TMP_SECS: u64 = 24 * 3600;
@@ -147,6 +147,7 @@ pub struct LinuxAuditReport {
     pub model_caches: Vec<PathArtifact>,
     pub old_backups: Vec<PathArtifact>,
     pub systemd: SystemdAudit,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -946,6 +947,29 @@ fn run_cmd_capture(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+// Use one budget per external call and stop probing a timed-out provider.
+fn run_audit_probe(cmd: &str, args: &[&str], warnings: &mut Vec<String>, deadline: Instant) -> Option<String> {
+    let warning = format!("{cmd}_probe_timeout");
+    if warnings.contains(&warning) {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        warnings.push(warning);
+        return None;
+    }
+    let mut command = Command::new(cmd);
+    command.args(args);
+    match crate::orphans::run_with_timeout(command, None, remaining.min(Duration::from_secs(5))) {
+        Ok((true, output)) => Some(output),
+        Err(SjError::Git(reason)) if reason == "git_timeout" => {
+            warnings.push(warning);
+            None
+        }
+        _ => None,
+    }
+}
+
 fn build_container_audit(
     runtime: &str,
     df_raw: &str,
@@ -1359,6 +1383,7 @@ pub fn discover_linux_audit_from_fixtures(mut fx: LinuxFixtures) -> LinuxAuditRe
         stale_tmp_entries,
         model_caches,
         old_backups,
+        warnings: Vec::new(),
         systemd: SystemdAudit {
             available: !fx.systemctl_system_raw.is_empty() || !fx.systemctl_user_raw.is_empty(),
             user_bus_available: !fx.systemctl_user_raw.is_empty(),
@@ -1381,25 +1406,17 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
     let active_mountpoints: HashSet<String> =
         mounts.iter().map(|m| m.mountpoint.clone()).collect();
 
-    let docker_df_raw = run_cmd_capture("docker", &["system", "df", "--format", "{{json .}}"])
-        .unwrap_or_default();
-    let docker_ps_raw =
-        run_cmd_capture("docker", &["ps", "-a", "--size", "--format", "{{json .}}"]).unwrap_or_default();
-    let docker_images_raw = run_cmd_capture(
-        "docker",
-        &["images", "--filter", "dangling=true", "--format", "{{json .}}"],
-    )
-    .unwrap_or_default();
+    let mut warnings = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let docker_df_raw = run_audit_probe("docker", &["system", "df", "--format", "{{json .}}"], &mut warnings, deadline).unwrap_or_default();
+    let docker_ps_raw = run_audit_probe("docker", &["ps", "-a", "--size", "--format", "{{json .}}"], &mut warnings, deadline).unwrap_or_default();
+    let docker_images_raw = run_audit_probe("docker", &["images", "--filter", "dangling=true", "--format", "{{json .}}"], &mut warnings, deadline).unwrap_or_default();
     let docker = build_container_audit("docker", &docker_df_raw, &docker_ps_raw, &docker_images_raw);
-
-    let podman_df_raw =
-        run_cmd_capture("podman", &["system", "df", "--format", "json"]).unwrap_or_default();
-    let podman_ps_raw =
-        run_cmd_capture("podman", &["ps", "-a", "--size", "--format", "json"]).unwrap_or_default();
+    let podman_df_raw = run_audit_probe("podman", &["system", "df", "--format", "json"], &mut warnings, deadline).unwrap_or_default();
+    let podman_ps_raw = run_audit_probe("podman", &["ps", "-a", "--size", "--format", "json"], &mut warnings, deadline).unwrap_or_default();
     let podman = build_container_audit("podman", &podman_df_raw, &podman_ps_raw, "");
-
     let journald_raw = if cfg!(target_os = "linux") {
-        run_cmd_capture("journalctl", &["--disk-usage"]).unwrap_or_default()
+        run_audit_probe("journalctl", &["--disk-usage"], &mut warnings, deadline).unwrap_or_default()
     } else {
         String::new()
     };
@@ -1410,6 +1427,7 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
         vacuum_target: "500M".to_string(),
     };
 
+    let systemd = collect_systemd_audit_with_warnings(&mut warnings, deadline);
     let apt_path = PathBuf::from("/var/cache/apt/archives");
     let apt_archives_bytes = if cfg!(target_os = "linux") {
         discover_apt_archives_bytes(&apt_path)
@@ -1430,7 +1448,6 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
     };
     let model_caches = discover_model_caches(home_dir, &ctx);
     let old_backups = discover_old_backups(home_dir, &ctx, DEFAULT_BACKUP_AGE_SECS);
-    let systemd = collect_systemd_audit();
 
     LinuxAuditReport {
         schema: SCHEMA_LINUX_AUDIT_V1.to_string(),
@@ -1450,61 +1467,35 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
         model_caches,
         old_backups,
         systemd,
+        warnings,
     }
 }
 
 pub fn collect_systemd_audit() -> SystemdAudit {
+    collect_systemd_audit_with_warnings(&mut Vec::new(), Instant::now() + Duration::from_secs(20))
+}
+
+fn collect_systemd_audit_with_warnings(warnings: &mut Vec<String>, deadline: Instant) -> SystemdAudit {
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (warnings, deadline);
         SystemdAudit::default()
     }
     #[cfg(target_os = "linux")]
     {
-        let sys_out = Command::new("systemctl")
-            .args(["--failed", "--no-legend", "--no-pager", "--plain"])
-            .output()
-            .ok();
-        let available = sys_out.as_ref().is_some_and(|o| o.status.success());
-        let system_failed = sys_out
-            .filter(|o| o.status.success())
-            .map(|o| parse_systemctl_failed(&String::from_utf8_lossy(&o.stdout), "system"))
-            .unwrap_or_default();
-
-        let user_out = Command::new("systemctl")
-            .args(["--user", "--failed", "--no-legend", "--no-pager", "--plain"])
-            .output()
-            .ok();
-        let user_bus_available = user_out.as_ref().is_some_and(|o| o.status.success());
-        let mut user_failed = user_out
-            .filter(|o| o.status.success())
-            .map(|o| parse_systemctl_failed(&String::from_utf8_lossy(&o.stdout), "user"))
-            .unwrap_or_default();
-
+        let sys_out = run_audit_probe("systemctl", &["--failed", "--no-legend", "--no-pager", "--plain"], warnings, deadline);
+        let available = sys_out.is_some();
+        let system_failed = sys_out.map(|out| parse_systemctl_failed(&out, "system")).unwrap_or_default();
+        let user_out = run_audit_probe("systemctl", &["--user", "--failed", "--no-legend", "--no-pager", "--plain"], warnings, deadline);
+        let user_bus_available = user_out.is_some();
+        let mut user_failed = user_out.map(|out| parse_systemctl_failed(&out, "user")).unwrap_or_default();
         if user_bus_available {
-            if let Ok(all_user) = Command::new("systemctl")
-                .args([
-                    "--user",
-                    "list-units",
-                    "--all",
-                    "--type=service,timer",
-                    "--no-legend",
-                    "--no-pager",
-                    "--plain",
-                ])
-                .output()
-            {
-                if all_user.status.success() {
-                    let parsed =
-                        parse_systemctl_failed(&String::from_utf8_lossy(&all_user.stdout), "user");
-                    for u in parsed {
-                        let sub = u.sub.to_ascii_lowercase();
-                        let act = u.active.to_ascii_lowercase();
-                        if u.is_podman_healthcheck
-                            && (act == "failed" || sub == "auto-restart" || sub == "failed")
-                            && !user_failed.iter().any(|e| e.unit == u.unit)
-                        {
-                            user_failed.push(u);
-                        }
+            if let Some(all_user) = run_audit_probe("systemctl", &["--user", "list-units", "--all", "--type=service,timer", "--no-legend", "--no-pager", "--plain"], warnings, deadline) {
+                for u in parse_systemctl_failed(&all_user, "user") {
+                    let sub = u.sub.to_ascii_lowercase();
+                    let act = u.active.to_ascii_lowercase();
+                    if u.is_podman_healthcheck && (act == "failed" || sub == "auto-restart" || sub == "failed") && !user_failed.iter().any(|e| e.unit == u.unit) {
+                        user_failed.push(u);
                     }
                 }
             }

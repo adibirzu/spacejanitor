@@ -215,6 +215,13 @@ pub fn build_remediation_plan_with_linux(
             discover_linux_audit(&ctx.home_dir, linux_opts.tmp_root_override.as_deref())
         });
 
+        for warning in &audit.warnings {
+            protected_exclusions.push(ExcludedItem {
+                path: "linux://audit".to_string(),
+                reason: warning.clone(),
+            });
+        }
+
         for cache in &audit.package_caches.user_caches {
             if cache.manual_review_only {
                 protected_exclusions.push(ExcludedItem {
