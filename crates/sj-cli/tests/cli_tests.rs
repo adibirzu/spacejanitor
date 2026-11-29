@@ -1945,3 +1945,26 @@ fn r5_mcp_audit_config_dir_on_dot_claude_emits_only_protected_target() {
         .collect();
     assert_eq!(ours.len(), 1, "{warnings:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn text_linux_plan_reports_probe_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = safe_tempdir();
+    let home = fs::canonicalize(tmp.path()).unwrap().join("home");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["docker", "podman", "journalctl", "systemctl"] {
+        let path = bin.join(name);
+        fs::write(&path, if name == "docker" { "#!/bin/sh\nexec /bin/sleep 10\n" } else { "#!/bin/sh\nexit 1\n" }).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = Command::new(sj_bin())
+        .args(["plan", home.to_str().unwrap(), "--include-linux"])
+        .env("HOME", &home).env("PATH", &bin)
+        .env_remove("HF_HOME").env_remove("OLLAMA_MODELS").env_remove("XDG_DATA_HOME")
+        .output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("docker_probe_timeout"));
+}
