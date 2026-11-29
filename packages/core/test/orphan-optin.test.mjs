@@ -23,6 +23,8 @@ function withGitShim(fn) {
     fs.mkdirSync(bin);
     const marker = path.join(dir, "GIT_SPAWNED");
     fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\necho "$@" >> "${marker}"\nexit 1\n`, { mode: 0o755 });
+    // Avoid creating rootless container storage inside the temporary HOME.
+    fs.writeFileSync(path.join(bin, "podman"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     const savedPath = process.env.PATH;
     process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
     try {

@@ -28,6 +28,54 @@ fn safe_tempdir() -> TempDir {
 }
 
 #[test]
+fn large_user_cache_is_reported_for_manual_review_without_becoming_a_plan_item() {
+    let tmp = safe_tempdir();
+    let home = fs::canonicalize(tmp.path()).unwrap().join("home");
+    let cache = home.join(".cache/pip");
+    fs::create_dir_all(&cache).unwrap();
+    for n in 0..1100 {
+        fs::write(cache.join(format!("{n:04}")), b"x").unwrap();
+    }
+    let model = home.join(".cache/huggingface/hub");
+    fs::create_dir_all(&model).unwrap();
+    for n in 0..1100 {
+        fs::write(model.join(format!("{n:04}")), b"xx").unwrap();
+    }
+    let protected_cache = home.join(".cache/yarn");
+    fs::create_dir_all(&protected_cache).unwrap();
+    fs::write(protected_cache.join(".env"), b"secret").unwrap();
+    let deep = home.join(".cache/uv/a/b/c/d");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("payload"), b"deep").unwrap();
+    let tmp_root = home.join("empty-tmp");
+    fs::create_dir_all(&tmp_root).unwrap();
+    let audit = discover_linux_audit_from_fixtures(LinuxFixtures {
+        home_dir: home.clone(), tmp_dir: tmp_root, apt_archives_dir: None,
+        mounts_raw: String::new(), docker_df_raw: String::new(), docker_ps_raw: String::new(),
+        docker_images_raw: String::new(), podman_df_raw: String::new(), podman_ps_raw: String::new(),
+        journald_usage_raw: String::new(), systemctl_system_raw: String::new(),
+        systemctl_user_raw: String::new(), stale_age_secs: 0,
+    });
+    let entry = audit.package_caches.user_caches.iter().find(|c| c.path == cache.to_string_lossy()).unwrap();
+    assert!(entry.manual_review_only);
+    assert!(entry.reason.contains("size_truncated"));
+    assert!(entry.bytes > 0 && entry.bytes < 1100);
+    assert!(!audit.package_caches.user_caches.iter().any(|c| c.path == protected_cache.to_string_lossy()));
+    let model_entry = audit.model_caches.iter().find(|c| c.path == model.to_string_lossy()).unwrap();
+    assert!(model_entry.manual_review_only && model_entry.reason.contains("size_truncated"));
+    assert!(model_entry.bytes > 0 && model_entry.bytes < 2200);
+    let deep_entry = audit.package_caches.user_caches.iter().find(|c| c.path == home.join(".cache/uv").to_string_lossy()).unwrap();
+    assert!(!deep_entry.manual_review_only);
+    assert_eq!(deep_entry.bytes, 4);
+    let plan = build_remediation_plan_with_linux(&home, &ProtectionContext::new(home.clone(), vec![]),
+        &PlanOptions::default(), &LinuxPlanOptions { include_linux: true, audit_override: Some(audit), tmp_root_override: None }).unwrap();
+    assert!(!plan.items.iter().any(|item| item.path == cache.to_string_lossy()));
+    assert!(plan.items.iter().any(|item| item.path == home.join(".cache/uv").to_string_lossy()));
+    assert!(plan.protected_exclusions.iter().any(|item| item.path == cache.to_string_lossy()));
+    assert!(plan.protected_exclusions.iter().any(|item| item.path == model.to_string_lossy() && item.reason.contains("size_truncated")));
+}
+
+#[test]
 fn linux_protected_system_and_container_roots_always_fail_closed() {
     let ctx = ProtectionContext::new(PathBuf::from("/home/developer"), vec![]);
     for p in [

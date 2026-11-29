@@ -979,6 +979,37 @@ fn build_container_audit(
     }
 }
 
+// Cache traversal is deliberately serial: a parallel walker may eagerly read an
+// entire huge directory before its iterator can enforce an entry limit.
+const CACHE_ENTRY_LIMIT: usize = 1_000;
+
+fn inspect_cache(root: &Path, ctx: &ProtectionContext) -> Option<(u64, bool)> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
+            if seen == CACHE_ENTRY_LIMIT {
+                return Some((bytes, true));
+            }
+            seen += 1;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || check_path_protection_anchored(&path, ctx).protected {
+                return None;
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    Some((bytes, false))
+}
+
 fn discover_user_caches(home_dir: &Path, ctx: &ProtectionContext) -> Vec<PathArtifact> {
     let mut out = Vec::new();
     for root in allowed_linux_cache_roots(home_dir) {
@@ -994,18 +1025,20 @@ fn discover_user_caches(home_dir: &Path, ctx: &ProtectionContext) -> Vec<PathArt
         if check_path_protection_anchored(&root, ctx).protected {
             continue;
         }
-        if meta.is_dir() && check_dir_descendants_safe(&root, ctx, 50_000).protected {
-            continue;
-        }
-        let bytes = dir_size_bounded_no_follow(&root, 4);
+        let (bytes, truncated) = if meta.is_dir() {
+            let Some(result) = inspect_cache(&root, ctx) else { continue };
+            result
+        } else {
+            (meta.len(), false)
+        };
         let (_, age_days) = path_age_days(&meta);
         out.push(PathArtifact {
             path: root.to_string_lossy().into_owned(),
             bytes,
             kind: "linux_user_cache".to_string(),
             age_days,
-            manual_review_only: false,
-            reason: "rebuildable_package_cache".to_string(),
+            manual_review_only: truncated,
+            reason: if truncated { "manual_review_only:size_truncated" } else { "rebuildable_package_cache" }.to_string(),
         });
     }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
@@ -1191,13 +1224,11 @@ fn discover_model_caches(home_dir: &Path, ctx: &ProtectionContext) -> Vec<PathAr
         if !p.is_absolute() || check_path_protection_anchored(&p, ctx).protected {
             continue;
         }
-        if meta.is_dir() && check_dir_descendants_safe(&p, ctx, 50_000).protected {
-            continue;
-        }
-        let bytes = if meta.is_dir() {
-            dir_size_bounded_no_follow(&p, 4)
+        let (bytes, truncated) = if meta.is_dir() {
+            let Some(result) = inspect_cache(&p, ctx) else { continue };
+            result
         } else {
-            meta.len()
+            (meta.len(), false)
         };
         let (_, age_days) = path_age_days(&meta);
         out.push(PathArtifact {
@@ -1206,7 +1237,7 @@ fn discover_model_caches(home_dir: &Path, ctx: &ProtectionContext) -> Vec<PathAr
             kind: "model_cache".to_string(),
             age_days,
             manual_review_only: true,
-            reason: "manual_review_only:model_cache".to_string(),
+            reason: if truncated { "manual_review_only:model_cache:size_truncated" } else { "manual_review_only:model_cache" }.to_string(),
         });
     }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
