@@ -1427,6 +1427,7 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
         vacuum_target: "500M".to_string(),
     };
 
+    let systemd = collect_systemd_audit_with_warnings(&mut warnings, deadline);
     let apt_path = PathBuf::from("/var/cache/apt/archives");
     let apt_archives_bytes = if cfg!(target_os = "linux") {
         discover_apt_archives_bytes(&apt_path)
@@ -1447,7 +1448,6 @@ pub fn discover_linux_audit(home_dir: &Path, tmp_dir: Option<&Path>) -> LinuxAud
     };
     let model_caches = discover_model_caches(home_dir, &ctx);
     let old_backups = discover_old_backups(home_dir, &ctx, DEFAULT_BACKUP_AGE_SECS);
-    let systemd = collect_systemd_audit_with_warnings(&mut warnings, deadline);
 
     LinuxAuditReport {
         schema: SCHEMA_LINUX_AUDIT_V1.to_string(),

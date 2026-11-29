@@ -1169,6 +1169,9 @@ fn run() -> Result<(), CliError> {
                     serde_json::to_string_pretty(&value).map_err(SjError::from)?
                 );
             } else {
+                for warning in plan.protected_exclusions.iter().filter(|item| item.path == "linux://audit") {
+                    eprintln!("linux-audit incomplete: {}", warning.reason);
+                }
                 println!(
                     "plan: mode={} mutated={} sha256={} items={} reclaimable={}B excluded={}",
                     plan.mode,
