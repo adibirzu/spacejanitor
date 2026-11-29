@@ -216,6 +216,13 @@ pub fn build_remediation_plan_with_linux(
         });
 
         for cache in &audit.package_caches.user_caches {
+            if cache.manual_review_only {
+                protected_exclusions.push(ExcludedItem {
+                    path: cache.path.clone(),
+                    reason: cache.reason.clone(),
+                });
+                continue;
+            }
             let p = Path::new(&cache.path);
             let prot = check_path_protection_anchored(p, ctx);
             if prot.protected {
@@ -363,7 +370,7 @@ pub fn build_remediation_plan_with_linux(
         for m in &audit.model_caches {
             protected_exclusions.push(ExcludedItem {
                 path: m.path.clone(),
-                reason: format!("manual_review_only:model_cache:{}B", m.bytes),
+                reason: format!("{}:{}B", m.reason, m.bytes),
             });
         }
         for b in &audit.old_backups {
