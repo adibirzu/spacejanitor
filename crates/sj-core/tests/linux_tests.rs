@@ -65,10 +65,12 @@ fn large_user_cache_is_reported_for_manual_review_without_becoming_a_plan_item()
     assert!(model_entry.manual_review_only && model_entry.reason.contains("size_truncated"));
     assert!(model_entry.bytes > 0 && model_entry.bytes < 2200);
     let deep_entry = audit.package_caches.user_caches.iter().find(|c| c.path == home.join(".cache/uv").to_string_lossy()).unwrap();
-    assert!(deep_entry.manual_review_only && deep_entry.reason.contains("size_truncated"));
+    assert!(!deep_entry.manual_review_only);
+    assert_eq!(deep_entry.bytes, 4);
     let plan = build_remediation_plan_with_linux(&home, &ProtectionContext::new(home.clone(), vec![]),
         &PlanOptions::default(), &LinuxPlanOptions { include_linux: true, audit_override: Some(audit), tmp_root_override: None }).unwrap();
     assert!(!plan.items.iter().any(|item| item.path == cache.to_string_lossy()));
+    assert!(plan.items.iter().any(|item| item.path == home.join(".cache/uv").to_string_lossy()));
     assert!(plan.protected_exclusions.iter().any(|item| item.path == cache.to_string_lossy()));
     assert!(plan.protected_exclusions.iter().any(|item| item.path == model.to_string_lossy() && item.reason.contains("size_truncated")));
 }

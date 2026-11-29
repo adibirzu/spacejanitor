@@ -982,14 +982,12 @@ fn build_container_audit(
 // Cache traversal is deliberately serial: a parallel walker may eagerly read an
 // entire huge directory before its iterator can enforce an entry limit.
 const CACHE_ENTRY_LIMIT: usize = 1_000;
-const CACHE_SIZE_DEPTH: usize = 4;
 
 fn inspect_cache(root: &Path, ctx: &ProtectionContext) -> Option<(u64, bool)> {
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    let mut pending = vec![root.to_path_buf()];
     let mut seen = 0usize;
     let mut bytes = 0u64;
-    let mut truncated = false;
-    while let Some((dir, depth)) = pending.pop() {
+    while let Some(dir) = pending.pop() {
         let entries = std::fs::read_dir(dir).ok()?;
         for entry in entries {
             let entry = entry.ok()?;
@@ -1002,19 +1000,14 @@ fn inspect_cache(root: &Path, ctx: &ProtectionContext) -> Option<(u64, bool)> {
             if meta.file_type().is_symlink() || check_path_protection_anchored(&path, ctx).protected {
                 return None;
             }
-            let entry_depth = depth + 1;
             if meta.is_dir() {
-                pending.push((path, entry_depth));
+                pending.push(path);
             } else if meta.is_file() {
-                if entry_depth <= CACHE_SIZE_DEPTH {
-                    bytes = bytes.saturating_add(meta.len());
-                } else {
-                    truncated = true;
-                }
+                bytes = bytes.saturating_add(meta.len());
             }
         }
     }
-    Some((bytes, truncated))
+    Some((bytes, false))
 }
 
 fn discover_user_caches(home_dir: &Path, ctx: &ProtectionContext) -> Vec<PathArtifact> {
